@@ -11,6 +11,7 @@
 #include "ldns/rr.h"
 #include "ldns/util.h"
 #include "ldns/zone.h"
+#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -31,11 +32,10 @@
 static void
 usage(char* prog)
 {
-  printf("Usage: %s [-s] [-h] [-v]"
+  printf("Usage: %s [-h] [-v] "
          "<zonefile1> <zonefile2>\n",
          prog);
 
-  printf("       -s - do not sort zones\n");
   printf("       -h - show usage and exit\n");
   printf("       -v - show the version and exit\n");
 }
@@ -156,11 +156,10 @@ int main(int argc, char** argv)
   ldns_rr_list *rrl1, *rrl2;
   int line_nr1 = 0, line_nr2 = 0;
   size_t rrc1, rrc2;
-  size_t num_rrsigs_del = 0, num_rrsigs_chg = 0, num_rrset_del = 0, num_rrset_chg = 0;
+  size_t num_rrsigs_del = 0, num_rrsigs_chg = 0, num_unsigned_rrset_del = 0, num_unsigned_rrset_chg = 0;
   int c;
-  bool sort = true;
 
-  while ((c = getopt(argc, argv, "ahvdicuUesZz")) != -1) {
+  while ((c = getopt(argc, argv, "hv")) != -1) {
     switch (c) {
     case 'h':
       usage(argv[0]);
@@ -173,9 +172,9 @@ int main(int argc, char** argv)
              ldns_version());
       exit(EXIT_SUCCESS);
       break;
-    case 's':
-      sort = false;
-      break;
+    default:
+      usage(argv[0]);
+      exit(EXIT_FAILURE);
     }
   }
 
@@ -246,12 +245,12 @@ int main(int argc, char** argv)
     exit(EXIT_FAILURE);
   }
 
-  // if (ldns_rr_compare(z1_soa, z2_soa) == 0) {
-  //   printf("0,0,0,0,0\n");
-  //   ldns_zone_deep_free(z2);
-  //   ldns_zone_deep_free(z1);
-  //   exit(EXIT_SUCCESS);
-  // }
+  if (ldns_rr_compare(z1_soa, z2_soa) == 0) {
+    printf("0,0,0,0,0\n");
+    ldns_zone_deep_free(z2);
+    ldns_zone_deep_free(z1);
+    exit(EXIT_SUCCESS);
+  }
 
   rrl1 = ldns_zone_rrs(z1);
   ldns_rr_list* wsoa = ldns_rr_list_new();
@@ -267,79 +266,71 @@ int main(int argc, char** argv)
   rrl2 = wsoa;
   rrc2 = ldns_rr_list_rr_count(rrl2);
 
-  if (sort) {
-    /* canonicalize zone 1 */
-    ldns_rr2canonical(ldns_zone_soa(z1));
-    for (i = 0; i < ldns_rr_list_rr_count(ldns_zone_rrs(z1)); i++) {
-      ldns_rr2canonical(ldns_rr_list_rr(ldns_zone_rrs(z1), i));
-    }
-    /* sort zone 1 */
-    sort_zone_rrset_rrsig(rrl1);
-    /* canonicalize zone 2 */
-    ldns_rr2canonical(ldns_zone_soa(z2));
-    for (i = 0; i < ldns_rr_list_rr_count(ldns_zone_rrs(z2)); i++) {
-      ldns_rr2canonical(ldns_rr_list_rr(ldns_zone_rrs(z2), i));
-    }
-    /* sort zone 2 */
-    sort_zone_rrset_rrsig(rrl2);
+  ldns_rr2canonical(ldns_zone_soa(z1));
+  for (i = 0; i < ldns_rr_list_rr_count(ldns_zone_rrs(z1)); i++) {
+    ldns_rr2canonical(ldns_rr_list_rr(ldns_zone_rrs(z1), i));
   }
+  sort_zone_rrset_rrsig(rrl1);
+  ldns_rr2canonical(ldns_zone_soa(z2));
+  for (i = 0; i < ldns_rr_list_rr_count(ldns_zone_rrs(z2)); i++) {
+    ldns_rr2canonical(ldns_rr_list_rr(ldns_zone_rrs(z2), i));
+  }
+  sort_zone_rrset_rrsig(rrl2);
 
   for (i = 0, j = 0; i < rrc1 || j < rrc2;) {
-    rrset_rrsig z1_rrs = {NULL, NULL}, z2_rrs = {NULL, NULL};
-    int cmp;
+    rrset_rrsig z1_rrset_rrsig = {NULL, NULL}, z2_rrset_rrsig = {NULL, NULL};
 
-    if (i >= rrc1) {
-      cmp = 1;
+    int rrset_key_cmp;
+    if (i >= rrc1) { // reached the end of zone 1: the rest of zone 2 is additions
+      rrset_key_cmp = 1;
     }
-    else if (j >= rrc2) {
-      cmp = -1;
+    else if (j >= rrc2) { // reached the end of zone 2: the rest of zone 1 is deletions
+      rrset_key_cmp = -1;
     }
     else {
-      cmp = rrset_key_compare(ldns_rr_list_rr(rrl1, i), ldns_rr_list_rr(rrl2, j));
+      rrset_key_cmp = rrset_key_compare(ldns_rr_list_rr(rrl1, i), ldns_rr_list_rr(rrl2, j));
     }
 
-    if (cmp <= 0) {
-      z1_rrs = get_rrset_rrsig(rrl1, &i);
+    // only advance the zone(s) holding the smaller key, so the other side stays aligned
+    if (rrset_key_cmp <= 0) {
+      z1_rrset_rrsig = get_rrset_rrsig(rrl1, &i);
     }
-    if (cmp >= 0) {
-      z2_rrs = get_rrset_rrsig(rrl2, &j);
+    if (rrset_key_cmp >= 0) {
+      z2_rrset_rrsig = get_rrset_rrsig(rrl2, &j);
     }
 
-    if (cmp < 0) {
-      /* RRset only in zone 1: removed */
-      if (z1_rrs.rrsigs != NULL) { // if RRset is unsigned
-        num_rrsigs_del += ldns_rr_list_rr_count(z1_rrs.rrsigs);
+    if (rrset_key_cmp == 0) { // rrset key are equal but are their RRs' RDATA also equal?
+      int rr_data_cmp = ldns_rr_list_compare(z1_rrset_rrsig.rrset, z2_rrset_rrsig.rrset);
+
+      if (rr_data_cmp == 0) { // no change
+        // do nothing
       }
-      num_rrset_del++;
+      else { // some RR in any of the RRset changed
+        // rrsigs is always allocated by get_rrset_rrsig(); "unsigned" means it is empty
+        if (ldns_rr_list_rr_count(z1_rrset_rrsig.rrsigs) > 0) {
+          num_rrsigs_chg += ldns_rr_list_rr_count(z1_rrset_rrsig.rrsigs);
+        }
+        else {
+          num_unsigned_rrset_chg++;
+        }
+      }
     }
-    else if (cmp > 0) {
-      /* RRset only in zone 2: added */
-      // we don't care about add in RRR
+    else if (rrset_key_cmp < 0) { // rrset key from zone got deleted
+      if (ldns_rr_list_rr_count(z1_rrset_rrsig.rrsigs) > 0) {
+        num_rrsigs_del += ldns_rr_list_rr_count(z1_rrset_rrsig.rrsigs);
+      }
+      else {
+        num_unsigned_rrset_del++;
+      }
     }
-    else {
-      // if (z1_rrs.rrsigs != NULL) {
-      //   size_t i1_rrsig;
-      //   for (i1_rrsig = 0; i1_rrsig < ldns_rr_list_rr_count(z1_rrs.rrsigs); i1_rrsig++) {
-      //
-      //     if (i1_rrsig >= ldns_rr_list_rr_count(z2_rrs.rrsigs)) {
-      //       num_rrsigs_del += ldns_rr_list_rr_count(z1_rrs.rrsigs) - ldns_rr_list_rr_count(z2_rrs.rrsigs);
-      //       break;
-      //     }
-      //     if (ldns_rr_compare(ldns_rr_list_rr(z1_rrs.rrsigs, i1_rrsig), ldns_rr_list_rr(z2_rrs.rrsigs, i1_rrsig)) != 0) {
-      //       num_rrsigs_chg++;
-      //     }
-      //   }
-      // }
-      //
-      // if (ldns_rr_list_compare(z1_rrs.rrset, z2_rrs.rrset) != 0) {
-      //   num_rrset_chg++;
-      // }
+    else if (rrset_key_cmp > 0) { // new RRset added to zone
+      // don't care for RRR
     }
 
-    ldns_rr_list_free(z1_rrs.rrset);
-    ldns_rr_list_free(z1_rrs.rrsigs);
-    ldns_rr_list_free(z2_rrs.rrset);
-    ldns_rr_list_free(z2_rrs.rrsigs);
+    ldns_rr_list_free(z1_rrset_rrsig.rrset);
+    ldns_rr_list_free(z1_rrset_rrsig.rrsigs);
+    ldns_rr_list_free(z2_rrset_rrsig.rrset);
+    ldns_rr_list_free(z2_rrset_rrsig.rrsigs);
   }
 
   uint32_t serial_diff = z2_soa_serial - z1_soa_serial;
@@ -347,8 +338,8 @@ int main(int argc, char** argv)
          (unsigned int)serial_diff,
          (unsigned int)num_rrsigs_del,
          (unsigned int)num_rrsigs_chg,
-         (unsigned int)num_rrset_del,
-         (unsigned int)num_rrset_chg);
+         (unsigned int)num_unsigned_rrset_del,
+         (unsigned int)num_unsigned_rrset_chg);
 
   ldns_rr_list_free(rrl1);
   ldns_rr_list_free(rrl2);
